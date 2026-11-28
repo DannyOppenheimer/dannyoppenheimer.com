@@ -32,9 +32,17 @@ export const PROJECTS = [
     desc: 'Have you ever agreed to pick up a friend from the airport, not been able to figure out a flight tracker, and ended up circling the arrivals loop for 20 minutes as you wait for their delayed plane to land? Use Bide: the app that makes meeting up as easy as possible. Share planned trips and outings with groups built directly into iMessage to make sure everyone gets there, without wasting a second of time. Built in Swift with PostgreSQL.',
   },
   {
+    slug: 'agent-tracker',
+    title: 'agent-tracker',
+    href: 'https://github.com/DannyOppenheimer/agent-tracker/releases',
+    img: '/projects/agent-tracker.png',
+    desc: 'A Windows terminal dashboard built in Python for monitoring live AI coding agent sessions, account usage limits, and session recaps.',
+    altText: 'agent-tracker terminal dashboard showing live AI agent sessions, animated mascots, and account usage cards',
+  },
+  {
     slug: 'drawtex',
     title: 'Drawtex',
-    href: 'https://github.com/DannyOppenheimer/Drawtex',
+    href: 'https://github.com/DannyOppenheimer/Drawtex/releases',
     img: '/projects/drawtex.png',
     desc: 'A Machine-Learning backed note taking app that quickly and easily converts drawn diagrams into Latex. Built with Python, PyTorch, scikit-learn, and more.',
     altText: 'Drawtex interface demonstrating hand-drawn diagram recognition and LaTeX conversion',

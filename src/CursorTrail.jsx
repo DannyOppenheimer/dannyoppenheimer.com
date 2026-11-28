@@ -36,15 +36,28 @@ export default function CursorTrail() {
     const cw = CURSOR_SIZE
     const ch = CURSOR_SIZE / ratio
 
+    let raf = 0
+    function scheduleFrame() {
+      if (!raf && !document.hidden) raf = requestAnimationFrame(frame)
+    }
+
     // ── Load cursor SVG and pre-render its black silhouette ──────────────────
     // The silhouette is created once on load so we never touch ctx.filter at
     // runtime — drawing a cached canvas element per stamp is much faster.
     const img = new Image()
     let imgReady  = false
+    let cursorCanvas = null // pre-rasterized SVG cursor for fast GPU blits
     let silCanvas = null  // offscreen canvas holding the black silhouette
 
     img.onload = () => {
       imgReady = true
+
+      cursorCanvas = document.createElement('canvas')
+      cursorCanvas.width = Math.ceil(cw * dpr)
+      cursorCanvas.height = Math.ceil(ch * dpr)
+      const curCtx = cursorCanvas.getContext('2d')
+      curCtx.scale(dpr, dpr)
+      curCtx.drawImage(img, 0, 0, cw, ch)
 
       silCanvas = document.createElement('canvas')
       silCanvas.width  = Math.ceil(cw * dpr)
@@ -53,10 +66,12 @@ export default function CursorTrail() {
       silCtx.scale(dpr, dpr)
       // Draw the real cursor, then composite a black fill over every opaque
       // pixel — result is a solid-black cutout of the cursor shape.
-      silCtx.drawImage(img, 0, 0, cw, ch)
+      silCtx.drawImage(cursorCanvas, 0, 0, cw, ch)
       silCtx.globalCompositeOperation = 'source-in'
       silCtx.fillStyle = '#0a0d0d'
       silCtx.fillRect(0, 0, cw, ch)
+      forceDraw = true
+      scheduleFrame()
     }
     img.src = '/cursor.svg'
 
@@ -73,6 +88,7 @@ export default function CursorTrail() {
       // Resizing wipes the canvas, so the next frame must repaint.
       drawnBox = null
       forceDraw = true
+      scheduleFrame()
     }
 
     // What was painted last frame, so each frame clears only that region (not
@@ -99,9 +115,13 @@ export default function CursorTrail() {
       headY = e.clientY
       seen   = true
       inside = true
+      scheduleFrame()
     }
     function onOut(e) {
-      if (!e.relatedTarget && !e.toElement) inside = false
+      if (!e.relatedTarget && !e.toElement) {
+        inside = false
+        scheduleFrame()
+      }
     }
 
     // Hide the native cursor everywhere while ours is active.
@@ -109,8 +129,8 @@ export default function CursorTrail() {
     style.textContent = '*, *::before, *::after { cursor: none !important }'
     document.head.appendChild(style)
 
-    let raf = 0
     function frame() {
+      raf = 0
       let stamps = null
 
       if (seen && inside) {
@@ -196,10 +216,10 @@ export default function CursorTrail() {
         }
 
         // ── Real cursor — drawn last so it always sits above the extrusion ───
-        if (showCursor) {
+        if (showCursor && cursorCanvas) {
           const x = headX - cw * HOT_X
           const y = headY - ch * HOT_Y
-          ctx.drawImage(img, x, y, cw, ch)
+          ctx.drawImage(cursorCanvas, x, y, cw, ch)
           if (x < l) l = x
           if (y < t) t = y
           if (x + cw > r) r = x + cw
@@ -213,19 +233,32 @@ export default function CursorTrail() {
         lastHadStamps = hasStamps
       }
 
-      raf = requestAnimationFrame(frame)
+      if (!unchanged || hasStamps || smoothExtruPx >= 0.5) {
+        scheduleFrame()
+      }
     }
-    raf = requestAnimationFrame(frame)
+
+    function onVisibility() {
+      if (document.hidden) {
+        cancelAnimationFrame(raf)
+        raf = 0
+      } else if (seen && inside) {
+        forceDraw = true
+        scheduleFrame()
+      }
+    }
 
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerout', onOut)
     window.addEventListener('resize', resize)
+    document.addEventListener('visibilitychange', onVisibility)
 
     return () => {
       cancelAnimationFrame(raf)
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerout', onOut)
       window.removeEventListener('resize', resize)
+      document.removeEventListener('visibilitychange', onVisibility)
       style.remove()
     }
   }, [])

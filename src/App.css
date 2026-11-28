@@ -388,7 +388,7 @@
   height: auto;
   flex: 0 1 auto;
   border-radius: clamp(0.5rem, 1vw, 0.85rem);
-  filter: drop-shadow(0 12px 18px rgba(60, 25, 5, 0.38));
+  box-shadow: 0 12px 18px rgba(60, 25, 5, 0.38);
   animation: phone-float-left 5.2s ease-in-out infinite;
   will-change: transform;
 }

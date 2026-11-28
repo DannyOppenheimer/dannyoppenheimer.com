@@ -165,10 +165,24 @@ function iconPath(d) {
   return p
 }
 
+const BG_COLOR = '#f7f2e1'
 const SWAY_RATE = (2 * Math.PI) / SWAY_PERIOD
 const GRASS_CFG = { lay: LAY_TIME, stand: STAND_TIME, turn: TURN_TIME }
 const PFP_CFG = { lay: PFP_LAY_TIME, stand: PFP_STAND_TIME, turn: PFP_TURN_TIME }
 const ICON_CFG = { lay: ICON_LAY_TIME, stand: ICON_STAND_TIME, turn: ICON_TURN_TIME }
+
+// Precomputed 1024-entry sin lookup table for fast per-blade breeze sway, and
+// 360-entry HSL string table to avoid per-frame color string allocations.
+const TRIG_N = 1024
+const TRIG_MASK = TRIG_N - 1
+const TRIG_SCALE = TRIG_N / (Math.PI * 2)
+const SIN_TABLE = Float32Array.from({ length: TRIG_N }, (_, i) => Math.sin((i / TRIG_N) * Math.PI * 2))
+const fastSin = (rad) => SIN_TABLE[((rad * TRIG_SCALE) | 0) & TRIG_MASK]
+const fastCos = (rad) => SIN_TABLE[(((rad * TRIG_SCALE) | 0) + (TRIG_N >> 2)) & TRIG_MASK]
+const HUE_BUCKETS = 72
+const HUE_STEP = 360 / HUE_BUCKETS
+const HSL_BUCKETS = Array.from({ length: HUE_BUCKETS }, (_, i) => `hsl(${i * HUE_STEP} 100% 60%)`)
+const COS45 = Math.SQRT1_2
 
 // Ease `cur` toward `target`, closing the gap over time-constant `time` (s).
 // Exponential + dt-based, so the feel is identical at any frame rate.
@@ -257,19 +271,23 @@ function poissonFill(width, height, minDist, accept, pad) {
   return pts
 }
 
-// Project (x, y) just outside a feature: if it sits within the feature's own
+// Project point `p` just outside a feature: if it sits within the feature's own
 // gap (`bb.gap`), shove it radially out to a clean ring at `radius + gap`.
-// Returns the corrected point. For the bar (halfLen > 0) it's the distance to
-// its centre line, so the ring is a stadium that hugs the bar's real shape.
-function projectOutOfFeature(x, y, bb) {
-  const cx = Math.min(bb.x + bb.halfLen, Math.max(bb.x - bb.halfLen, x))
-  const vx = x - cx
-  const vy = y - bb.y
+// Mutates `p` in place to avoid per-iteration allocations.
+function projectOutOfFeature(p, bb) {
+  const cx = Math.min(bb.x + bb.halfLen, Math.max(bb.x - bb.halfLen, p.x))
+  const vx = p.x - cx
+  const vy = p.y - bb.y
   const d = Math.hypot(vx, vy)
   const need = bb.r + bb.gap
-  if (d >= need) return { x, y }
-  if (d > 1e-4) return { x: cx + (vx / d) * need, y: bb.y + (vy / d) * need }
-  return { x: cx + need, y: bb.y }
+  if (d >= need) return
+  if (d > 1e-4) {
+    p.x = cx + (vx / d) * need
+    p.y = bb.y + (vy / d) * need
+  } else {
+    p.x = cx + need
+    p.y = bb.y
+  }
 }
 
 // Lloyd-style relaxation. Each pass: every point drifts away from its near
@@ -289,21 +307,20 @@ function relaxField(pts, features, boxes, width, height, iters, pad) {
   const gh = Math.ceil((maxY - minY) / cell) + 1
   const maxStep = SPACING * 0.35
 
-  const outOfBoxes = (x, y) => {
+  const outOfBoxes = (p) => {
     for (const box of boxes) {
-      if (x >= box.l && x <= box.r && y >= box.t && y <= box.b) {
-        const dl = x - box.l
-        const dr = box.r - x
-        const dt = y - box.t
-        const db = box.b - y
+      if (p.x >= box.l && p.x <= box.r && p.y >= box.t && p.y <= box.b) {
+        const dl = p.x - box.l
+        const dr = box.r - p.x
+        const dt = p.y - box.t
+        const db = box.b - p.y
         const m = Math.min(dl, dr, dt, db)
-        if (m === dl) x = box.l
-        else if (m === dr) x = box.r
-        else if (m === dt) y = box.t
-        else y = box.b
+        if (m === dl) p.x = box.l
+        else if (m === dr) p.x = box.r
+        else if (m === dt) p.y = box.t
+        else p.y = box.b
       }
     }
-    return { x, y }
   }
 
   for (let it = 0; it < iters; it++) {
@@ -354,16 +371,12 @@ function relaxField(pts, features, boxes, width, height, iters, pad) {
         nx += (dx / m) * step
         ny += (dy / m) * step
       }
-      nx = Math.min(maxX, Math.max(minX, nx))
-      ny = Math.min(maxY, Math.max(minY, ny))
+      p.x = Math.min(maxX, Math.max(minX, nx))
+      p.y = Math.min(maxY, Math.max(minY, ny))
       for (const bb of features) {
-        const pr = projectOutOfFeature(nx, ny, bb)
-        nx = pr.x
-        ny = pr.y
+        projectOutOfFeature(p, bb)
       }
-      const ob = outOfBoxes(nx, ny)
-      p.x = ob.x
-      p.y = ob.y
+      outOfBoxes(p)
     }
   }
 }
@@ -451,12 +464,9 @@ function danceArms(b, parity, segName, t, width, height) {
       return { arms: [{ a: -Math.PI / 2 + dir * 2 * Math.PI * spin, len: R * ext }], scale: 1 }
     }
     case 'plus':
-      return { arms: [0, Math.PI / 2, Math.PI, -Math.PI / 2].map((a) => ({ a, len: ob })), scale: 1 }
+      return { arms: [{ a: 0, len: ob }, { a: Math.PI / 2, len: ob }], diam: true, scale: 1 }
     case 'cross':
-      return {
-        arms: [Math.PI / 4, (3 * Math.PI) / 4, (-3 * Math.PI) / 4, -Math.PI / 4].map((a) => ({ a, len: ob })),
-        scale: 1,
-      }
+      return { arms: [{ a: Math.PI / 4, len: ob }, { a: -Math.PI / 4, len: ob }], diam: true, scale: 1 }
     case 'rippleDiag': {
       // Five crests sweep the diagonal from the top-right down to the bottom-left,
       // a few visible on screen at once.
@@ -509,14 +519,18 @@ function makeBlade(x, y) {
   return {
     x,
     y,
+    ex: x,
+    ey: y,
     lean: 0,
     angle: 0,
     targetAngle: 0,
     lastHit: -Infinity,
     parity: 0,
+    active: false,
     phaseX: Math.random() * Math.PI * 2,
     phaseY: Math.random() * Math.PI * 2,
     swaySpeed: 0.7 + Math.random() * 0.6,
+    hueBucket: 0,
     danceHue: Math.random() * 360,
   }
 }
@@ -579,8 +593,10 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
   // Brief window after the projects page closes during which scroll events
   // don't drive the wind.
   const scrollQuietUntilRef = useRef(0)
+  const syncPauseRef = useRef(null)
   useEffect(() => {
     if (!projectsOpen) scrollQuietUntilRef.current = performance.now() + 400
+    syncPauseRef.current?.(projectsOpen)
   }, [projectsOpen])
 
   useEffect(() => {
@@ -588,20 +604,107 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
     const container = containerRef.current
     if (!canvas || !container) return
 
-    const ctx = canvas.getContext('2d')
+    const ctx = canvas.getContext('2d', { alpha: false })
     const dpr = Math.min(window.devicePixelRatio || 1, 2)
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
     const photo = new Image()
     let photoReady = false
+    let pfpCache = null
+    let pfpCacheR = 0
     photo.onload = () => {
       photoReady = true
+      pfpCacheR = 0 // force cache build on next drawPhotoHead
     }
     photo.src = profilePhoto
 
+    const DOT_PAD = 3
+    const SHADOW_DY = BLADE_RADIUS * 0.55
+    const DOT_CELL_CSS = Math.ceil(BLADE_RADIUS * 2 + SHADOW_DY * 2 + DOT_PAD * 2)
+    const DOT_HALF = DOT_CELL_CSS / 2
+    const DOT_CELL_PX = Math.ceil(DOT_CELL_CSS * dpr)
+    const dotSheet = document.createElement('canvas')
+    dotSheet.width = DOT_CELL_PX * 3
+    dotSheet.height = DOT_CELL_PX
+    {
+      const dCtx = dotSheet.getContext('2d')
+      const s = DOT_CELL_PX / DOT_CELL_CSS
+      dCtx.setTransform(s, 0, 0, s, 0, 0)
+      dCtx.fillStyle = SHADOW_COLOR
+      dCtx.beginPath()
+      dCtx.arc(DOT_HALF, DOT_HALF, BLADE_RADIUS, 0, Math.PI * 2)
+      dCtx.fill()
+
+      dCtx.fillStyle = GRASS_COLOR
+      dCtx.beginPath()
+      dCtx.arc(DOT_CELL_CSS + DOT_HALF, DOT_HALF, BLADE_RADIUS, 0, Math.PI * 2)
+      dCtx.fill()
+
+      dCtx.fillStyle = SHADOW_COLOR
+      dCtx.beginPath()
+      dCtx.arc(DOT_CELL_CSS * 2 + DOT_HALF, DOT_HALF + SHADOW_DY, BLADE_RADIUS, 0, Math.PI * 2)
+      dCtx.fill()
+      dCtx.fillStyle = GRASS_COLOR
+      dCtx.beginPath()
+      dCtx.arc(DOT_CELL_CSS * 2 + DOT_HALF, DOT_HALF, BLADE_RADIUS, 0, Math.PI * 2)
+      dCtx.fill()
+    }
+
+    let barHeadSprite = null
+    let barShadowSprite = null
+    let barSpriteW = 0
+    let barSpriteH = 0
+    function rebuildBarSprites(r, half, label, fontPx) {
+      const pad = 4
+      barSpriteW = Math.ceil((half + r + pad) * 2)
+      barSpriteH = Math.ceil((r + pad) * 2)
+      const pw = Math.ceil(barSpriteW * dpr)
+      const ph = Math.ceil(barSpriteH * dpr)
+      const cx = barSpriteW / 2
+      const cy = barSpriteH / 2
+      const drawPill = (c, color) => {
+        c.setTransform(dpr, 0, 0, dpr, 0, 0)
+        c.clearRect(0, 0, barSpriteW, barSpriteH)
+        c.lineCap = 'round'
+        c.lineWidth = r * 2
+        c.strokeStyle = color
+        c.beginPath()
+        c.moveTo(cx - half, cy)
+        c.lineTo(cx + half, cy)
+        c.stroke()
+      }
+      if (!barShadowSprite) barShadowSprite = document.createElement('canvas')
+      barShadowSprite.width = pw
+      barShadowSprite.height = ph
+      drawPill(barShadowSprite.getContext('2d'), SHADOW_COLOR)
+
+      if (!barHeadSprite) barHeadSprite = document.createElement('canvas')
+      barHeadSprite.width = pw
+      barHeadSprite.height = ph
+      const bCtx = barHeadSprite.getContext('2d')
+      drawPill(bCtx, GRASS_COLOR)
+      bCtx.font = `${fontPx}px Bungee, system-ui, sans-serif`
+      bCtx.fillStyle = RING_COLOR
+      bCtx.textAlign = 'center'
+      bCtx.textBaseline = 'middle'
+      bCtx.fillText(label, cx, cy)
+    }
+
     let blades = []
+    let activeBlades = []
+    const GRID_CELL = CURSOR_REACH
+    let bladeGrid = []
+    let gridCols = 0
+    let gridRows = 0
+    let danceHueGroups = Array.from({ length: HUE_BUCKETS }, () => [])
+    let lastBuildSizeKey = ''
+    let lastBoxesKey = ''
     let width = 0
     let height = 0
+    let observedW = -1
+    let observedH = -1
+    let containerLeft = 0
+    let containerTop = 0
     let raf = 0
     // Sway amplitude scale for the PROJECTS bar: snaps to 0 (frozen at rest)
     // while the projects page is open, eases back to 1 once it closes.
@@ -688,7 +791,13 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
       dance.phase = 'intro'
       dance.phaseStart = now
       // Fresh random hues each time so no two parties look alike.
-      for (const b of blades) b.danceHue = Math.random() * 360
+      for (let i = 0; i < HUE_BUCKETS; i++) danceHueGroups[i].length = 0
+      for (const b of blades) {
+        const bucket = (Math.random() * HUE_BUCKETS) | 0
+        b.hueBucket = bucket
+        b.danceHue = bucket * HUE_STEP
+        danceHueGroups[bucket].push(b)
+      }
       for (const b of bigBlades) b.danceHue = Math.random() * 360
       if (mailBlade) {
         mailBlade.glyph = 'mail'
@@ -754,29 +863,50 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
       }
     }
 
-    // One padded box per title line (relative to the canvas) used to carve holes.
-    function nameBoxes() {
-      const el = nameRef && nameRef.current
-      if (!el) return []
-      const cr = container.getBoundingClientRect()
-      const kids = el.children.length ? el.children : [el]
-      const boxes = []
-      for (const k of kids) {
-        const nr = k.getBoundingClientRect()
-        boxes.push({
-          l: nr.left - cr.left - NAME_PAD,
-          t: nr.top - cr.top - NAME_PAD,
-          r: nr.right - cr.left + NAME_PAD,
-          b: nr.bottom - cr.top + NAME_PAD,
-        })
-      }
-      return boxes
-    }
-
-    function build() {
+    function build(onlyIfChanged = false) {
       const rect = container.getBoundingClientRect()
-      width = rect.width
-      height = rect.height
+      const nextW = rect.width
+      const nextH = rect.height
+      const sizeKey = `${Math.round(nextW)}x${Math.round(nextH)}`
+
+      // The title's no-blade box gets its own gap, separate from the other features.
+      const cr = rect
+      const el = nameRef && nameRef.current
+      const rawBoxes = []
+      if (el) {
+        const kids = el.children.length ? el.children : [el]
+        for (const k of kids) {
+          const nr = k.getBoundingClientRect()
+          rawBoxes.push({
+            l: nr.left - cr.left - NAME_PAD,
+            t: nr.top - cr.top - NAME_PAD,
+            r: nr.right - cr.left + NAME_PAD,
+            b: nr.bottom - cr.top + NAME_PAD,
+          })
+        }
+      }
+      const boxesKey = rawBoxes.map((b) => `${Math.round(b.l)},${Math.round(b.t)},${Math.round(b.r)},${Math.round(b.b)}`).join(';')
+
+      if (onlyIfChanged && sizeKey === lastBuildSizeKey && boxesKey === lastBoxesKey) {
+        // Font finished loading without changing title layout — just refresh bar text sprite.
+        let fontPx = Math.round(bar.r * 0.95)
+        ctx.font = `${fontPx}px Bungee, system-ui, sans-serif`
+        const maxBarW = bar.halfLen * 2 - bar.r * 0.8
+        const labelW = ctx.measureText(bar.label).width
+        if (labelW > maxBarW) fontPx = Math.floor((fontPx * maxBarW) / labelW)
+        bar.drawnFontPx = fontPx
+        rebuildBarSprites(bar.r, bar.halfLen, bar.label, fontPx)
+        return
+      }
+
+      lastBuildSizeKey = sizeKey
+      lastBoxesKey = boxesKey
+      width = nextW
+      height = nextH
+      containerLeft = rect.left
+      containerTop = rect.top
+      observedW = width
+      observedH = height
       canvas.width = Math.round(width * dpr)
       canvas.height = Math.round(height * dpr)
       canvas.style.width = `${width}px`
@@ -851,7 +981,15 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
         bar.y = Math.max(bar.r + 8, Math.min(height - bar.r - 8, bar.fy * height))
       }
 
-      const fontPx = bar.drawnFontPx || Math.round(bar.r * 0.95)
+      let fontPx = Math.round(bar.r * 0.95)
+      ctx.font = `${fontPx}px Bungee, system-ui, sans-serif`
+      const maxBarW = bar.halfLen * 2 - bar.r * 0.8
+      const labelW = ctx.measureText(bar.label).width
+      if (labelW > maxBarW) {
+        fontPx = Math.floor((fontPx * maxBarW) / labelW)
+      }
+      bar.drawnFontPx = fontPx
+      rebuildBarSprites(bar.r, bar.halfLen, bar.label, fontPx)
       onProjectsReadyRef.current?.({
         cx: rect.left + bar.x,
         cy: rect.top + bar.y,
@@ -868,7 +1006,7 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
       })
 
       // The title's no-blade box gets its own gap, separate from the other features.
-      const featureBoxes = nameBoxes().map((b) => ({
+      const featureBoxes = rawBoxes.map((b) => ({
         l: b.l - TITLE_GAP,
         t: b.t - TITLE_GAP,
         r: b.r + TITLE_GAP,
@@ -897,6 +1035,15 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
         b.parity = (Math.round(p.x / SPACING) + Math.round(p.y / SPACING)) & 1
         return b
       })
+      activeBlades = []
+      gridCols = Math.max(1, Math.ceil((width + 2 * OFFSCREEN_PAD) / GRID_CELL))
+      gridRows = Math.max(1, Math.ceil((height + 2 * OFFSCREEN_PAD) / GRID_CELL))
+      bladeGrid = Array.from({ length: gridCols * gridRows }, () => [])
+      for (const b of blades) {
+        const gx = Math.min(gridCols - 1, Math.max(0, ((b.x + OFFSCREEN_PAD) / GRID_CELL) | 0))
+        const gy = Math.min(gridRows - 1, Math.max(0, ((b.y + OFFSCREEN_PAD) / GRID_CELL) | 0))
+        bladeGrid[gy * gridCols + gx].push(b)
+      }
       // The dance gives the jumbo blades a parity too (for counter-rotation etc).
       for (const bb of bigBlades) {
         bb.parity = (Math.round(bb.x / SPACING) + Math.round(bb.y / SPACING)) & 1
@@ -909,10 +1056,27 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
     // to a flat dot, so it never swings around on the way down.
     function settle(b, now, dt, cfg) {
       const held = (now - b.lastHit) / 1000 < LINGER
+      if (!held && b.lean === 0) return
       const targetLean = held ? 1 : 0
       b.lean = approach(b.lean, targetLean, dt, targetLean > b.lean ? cfg.lay : cfg.stand)
+      if (!held && b.lean < 1e-4) b.lean = 0
       if (held) {
         b.angle = approachAngle(b.angle, b.targetAngle, dt, cfg.turn)
+      }
+    }
+
+    function settleGrass(b, now, kLay, kStand, kTurn) {
+      const held = (now - b.lastHit) / 1000 < LINGER
+      if (held) {
+        b.lean += (1 - b.lean) * kLay
+        const diff = Math.atan2(Math.sin(b.targetAngle - b.angle), Math.cos(b.targetAngle - b.angle))
+        b.angle += diff * kTurn
+      } else {
+        b.lean -= b.lean * kStand
+        if (b.lean < 1e-4) {
+          b.lean = 0
+          b.active = false
+        }
       }
     }
 
@@ -937,83 +1101,105 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
       b.targetAngle = Math.atan2(mixY * dir, mixX * dir)
       if (fresh && b.lean < 0.05) b.angle = b.targetAngle
       b.lastHit = now
+      if (!b.kind && !b.active) {
+        b.active = true
+        activeBlades.push(b)
+      }
     }
 
-    // Draw a 24×24 icon centred at (cx, cy), scaled to `box`, in white.
-    function drawIcon(name, cx, cy, box) {
-      ctx.save()
-      ctx.translate(cx, cy)
+    // Draw a 24×24 icon centred at (cx, cy), scaled to `box`, in white, onto `targetCtx`.
+    function renderIconTo(targetCtx, name, cx, cy, box) {
+      targetCtx.save()
+      targetCtx.translate(cx, cy)
       const s = box / 24
-      ctx.scale(s, s)
-      ctx.translate(-12, -12)
-      ctx.fillStyle = RING_COLOR
-      ctx.strokeStyle = RING_COLOR
-      ctx.lineWidth = 2
-      ctx.lineCap = 'round'
-      ctx.lineJoin = 'round'
+      targetCtx.scale(s, s)
+      targetCtx.translate(-12, -12)
+      targetCtx.fillStyle = RING_COLOR
+      targetCtx.strokeStyle = RING_COLOR
+      targetCtx.lineWidth = 2
+      targetCtx.lineCap = 'round'
+      targetCtx.lineJoin = 'round'
       if (ICON_FILL[name]) {
-        ctx.fill(iconPath(ICON_FILL[name]))
+        targetCtx.fill(iconPath(ICON_FILL[name]))
       } else if (name === 'camera') {
         // Detailed SLR: body, pentaprism viewfinder, flash, big lens, dial.
-        ctx.beginPath()
-        ctx.roundRect(2, 8, 20, 12, 2.5)
-        ctx.stroke()
+        targetCtx.beginPath()
+        targetCtx.roundRect(2, 8, 20, 12, 2.5)
+        targetCtx.stroke()
         // Pentaprism hump on top.
-        ctx.beginPath()
-        ctx.moveTo(8, 8)
-        ctx.lineTo(9.3, 4.8)
-        ctx.lineTo(14.7, 4.8)
-        ctx.lineTo(16, 8)
-        ctx.stroke()
+        targetCtx.beginPath()
+        targetCtx.moveTo(8, 8)
+        targetCtx.lineTo(9.3, 4.8)
+        targetCtx.lineTo(14.7, 4.8)
+        targetCtx.lineTo(16, 8)
+        targetCtx.stroke()
         // Flash on the shoulder.
-        ctx.beginPath()
-        ctx.roundRect(3.4, 6, 2.8, 2, 0.6)
-        ctx.stroke()
+        targetCtx.beginPath()
+        targetCtx.roundRect(3.4, 6, 2.8, 2, 0.6)
+        targetCtx.stroke()
         // Control dial top-right.
-        ctx.beginPath()
-        ctx.arc(18.6, 6.8, 1, 0, Math.PI * 2)
-        ctx.stroke()
+        targetCtx.beginPath()
+        targetCtx.arc(18.6, 6.8, 1, 0, Math.PI * 2)
+        targetCtx.stroke()
         // Lens (outer + inner ring).
-        ctx.beginPath()
-        ctx.arc(12, 14, 4.3, 0, Math.PI * 2)
-        ctx.stroke()
-        ctx.beginPath()
-        ctx.arc(12, 14, 2.1, 0, Math.PI * 2)
-        ctx.stroke()
+        targetCtx.beginPath()
+        targetCtx.arc(12, 14, 4.3, 0, Math.PI * 2)
+        targetCtx.stroke()
+        targetCtx.beginPath()
+        targetCtx.arc(12, 14, 2.1, 0, Math.PI * 2)
+        targetCtx.stroke()
       } else if (name === 'mail') {
-        ctx.beginPath()
-        ctx.roundRect(2, 4.5, 20, 15, 2)
-        ctx.stroke()
-        ctx.beginPath()
-        ctx.moveTo(3, 6)
-        ctx.lineTo(12, 13)
-        ctx.lineTo(21, 6)
-        ctx.stroke()
+        targetCtx.beginPath()
+        targetCtx.roundRect(2, 4.5, 20, 15, 2)
+        targetCtx.stroke()
+        targetCtx.beginPath()
+        targetCtx.moveTo(3, 6)
+        targetCtx.lineTo(12, 13)
+        targetCtx.lineTo(21, 6)
+        targetCtx.stroke()
       } else if (name === 'file') {
-        ctx.stroke(iconPath('M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'))
-        ctx.stroke(iconPath('M14 2v6h6'))
-        ctx.beginPath()
-        ctx.moveTo(8, 13)
-        ctx.lineTo(16, 13)
-        ctx.moveTo(8, 17)
-        ctx.lineTo(16, 17)
-        ctx.moveTo(8, 9)
-        ctx.lineTo(10, 9)
-        ctx.stroke()
+        targetCtx.stroke(iconPath('M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'))
+        targetCtx.stroke(iconPath('M14 2v6h6'))
+        targetCtx.beginPath()
+        targetCtx.moveTo(8, 13)
+        targetCtx.lineTo(16, 13)
+        targetCtx.moveTo(8, 17)
+        targetCtx.lineTo(16, 17)
+        targetCtx.moveTo(8, 9)
+        targetCtx.lineTo(10, 9)
+        targetCtx.stroke()
       } else if (name === 'clipboard') {
         // Two overlapping cards — the standard "copy" icon.
-        ctx.beginPath()
-        ctx.roundRect(8, 8, 14, 14, 2)
-        ctx.stroke()
-        ctx.stroke(iconPath('M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2'))
+        targetCtx.beginPath()
+        targetCtx.roundRect(8, 8, 14, 14, 2)
+        targetCtx.stroke()
+        targetCtx.stroke(iconPath('M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2'))
       } else if (name === 'check') {
-        ctx.beginPath()
-        ctx.moveTo(5, 12.5)
-        ctx.lineTo(10, 17.5)
-        ctx.lineTo(19, 6.5)
-        ctx.stroke()
+        targetCtx.beginPath()
+        targetCtx.moveTo(5, 12.5)
+        targetCtx.lineTo(10, 17.5)
+        targetCtx.lineTo(19, 6.5)
+        targetCtx.stroke()
       }
-      ctx.restore()
+      targetCtx.restore()
+    }
+
+    const iconCache = new Map()
+    function getIconSprite(name, box) {
+      const pad = 4
+      const span = Math.ceil(box + pad * 2)
+      const key = `${name}:${span}`
+      let entry = iconCache.get(key)
+      if (entry) return entry
+      const c = document.createElement('canvas')
+      c.width = Math.ceil(span * dpr)
+      c.height = Math.ceil(span * dpr)
+      const cCtx = c.getContext('2d')
+      cCtx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      renderIconTo(cCtx, name, span / 2, span / 2, box)
+      entry = { canvas: c, span }
+      iconCache.set(key, entry)
+      return entry
     }
 
     // An icon head that honours the email blade's tornado-whirl glyph swap: while
@@ -1021,6 +1207,7 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
     // (where the glyph is swapped), then grows back showing the new glyph.
     function drawIconHead(b, cx, cy, box) {
       const glyph = b.glyph || b.icon
+      const sprite = getIconSprite(glyph, box)
       if (b.whirling) {
         const p = clamp01(b.whirl)
         ctx.save()
@@ -1028,29 +1215,51 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
         ctx.rotate(p * Math.PI * 2)
         const sc = Math.abs(Math.cos(p * Math.PI))
         ctx.scale(sc, sc)
-        drawIcon(glyph, 0, 0, box)
+        ctx.drawImage(sprite.canvas, -sprite.span / 2, -sprite.span / 2, sprite.span, sprite.span)
         ctx.restore()
       } else {
-        drawIcon(glyph, cx, cy, box)
+        ctx.drawImage(sprite.canvas, cx - sprite.span / 2, cy - sprite.span / 2, sprite.span, sprite.span)
       }
     }
 
-    // The photo head at the tip of the profile blade: clipped image + white ring.
-    function drawPhotoHead(tipX, tipY, r) {
+    function getPfpCache(r) {
+      if (!photoReady) return null
+      if (pfpCache && pfpCacheR === r) return pfpCache
       const pr = r - PFP_INSET
-      if (photoReady) {
-        ctx.save()
-        ctx.beginPath()
-        ctx.arc(tipX, tipY, pr, 0, Math.PI * 2)
-        ctx.clip()
-        const iw = photo.naturalWidth
-        const ih = photo.naturalHeight
-        const scale = Math.max((2 * pr) / iw, (2 * pr) / ih)
-        const dw = iw * scale
-        const dh = ih * scale
-        ctx.drawImage(photo, tipX - pr - (dw - 2 * pr) * 0.5, tipY - pr - (dh - 2 * pr) * 0.5, dw, dh)
-        ctx.restore()
+      const size = Math.ceil(r * 2 * dpr)
+      if (!pfpCache) pfpCache = document.createElement('canvas')
+      pfpCache.width = size
+      pfpCache.height = size
+      const pCtx = pfpCache.getContext('2d')
+      pCtx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      pCtx.save()
+      pCtx.beginPath()
+      pCtx.arc(r, r, pr, 0, Math.PI * 2)
+      pCtx.clip()
+      const iw = photo.naturalWidth
+      const ih = photo.naturalHeight
+      const scale = Math.max((2 * pr) / iw, (2 * pr) / ih)
+      const dw = iw * scale
+      const dh = ih * scale
+      pCtx.drawImage(photo, r - pr - (dw - 2 * pr) * 0.5, r - pr - (dh - 2 * pr) * 0.5, dw, dh)
+      pCtx.restore()
+      pCtx.strokeStyle = RING_COLOR
+      pCtx.lineWidth = Math.max(4, r * 0.06)
+      pCtx.beginPath()
+      pCtx.arc(r, r, pr, 0, Math.PI * 2)
+      pCtx.stroke()
+      pfpCacheR = r
+      return pfpCache
+    }
+
+    // The photo head at the tip of the profile blade: cached clipped image + white ring.
+    function drawPhotoHead(tipX, tipY, r) {
+      const cached = getPfpCache(r)
+      if (cached) {
+        ctx.drawImage(cached, tipX - r, tipY - r, r * 2, r * 2)
+        return
       }
+      const pr = r - PFP_INSET
       ctx.strokeStyle = RING_COLOR
       ctx.lineWidth = Math.max(4, r * 0.06)
       ctx.beginPath()
@@ -1091,6 +1300,38 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
       ctx.lineCap = 'round'
 
       if (b.kind === 'bar') {
+        if (color === GRASS_COLOR && barHeadSprite && barShadowSprite) {
+          const half = b.halfLen
+          const sh = r * 0.45 * 0.7
+          if (len >= 0.5) {
+            const slab = (bx, by, tx, ty) => {
+              ctx.beginPath()
+              ctx.moveTo(bx - half, by)
+              ctx.lineTo(bx + half, by)
+              ctx.lineTo(tx + half, ty)
+              ctx.lineTo(tx - half, ty)
+              ctx.closePath()
+            }
+            ctx.lineJoin = 'round'
+            ctx.lineCap = 'round'
+            ctx.lineWidth = r * 2
+            ctx.fillStyle = SHADOW_COLOR
+            ctx.strokeStyle = SHADOW_COLOR
+            slab(baseX, baseY + sh, tipX, tipY + sh)
+            ctx.fill()
+            ctx.stroke()
+            ctx.fillStyle = color
+            ctx.strokeStyle = color
+            slab(baseX, baseY, tipX, tipY)
+            ctx.fill()
+            ctx.stroke()
+          } else {
+            ctx.drawImage(barShadowSprite, baseX - barSpriteW / 2, baseY + sh - barSpriteH / 2, barSpriteW, barSpriteH)
+          }
+          ctx.drawImage(barHeadSprite, tipX - barSpriteW / 2, tipY - barSpriteH / 2, barSpriteW, barSpriteH)
+          return
+        }
+
         const half = b.halfLen
         const sh = r * 0.45 * 0.7 // projects bar: a slightly tighter shadow
         // The bar's body is its full-width stadium swept from the rooted base up
@@ -1123,15 +1364,8 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
         ctx.fill()
         ctx.stroke()
 
-        let fontPx = Math.round(r * 0.95)
+        const fontPx = b.drawnFontPx || Math.round(r * 0.95)
         ctx.font = `${fontPx}px Bungee, system-ui, sans-serif`
-        const maxW = half * 2 - r * 0.8
-        const w = ctx.measureText(b.label).width
-        if (w > maxW) {
-          fontPx = Math.floor((fontPx * maxW) / w)
-          ctx.font = `${fontPx}px Bungee, system-ui, sans-serif`
-        }
-        b.drawnFontPx = fontPx // the label's real size, handed to the parked title
         ctx.fillStyle = RING_COLOR
         ctx.textAlign = 'center'
         ctx.textBaseline = 'middle'
@@ -1174,32 +1408,115 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
     }
 
     function draw(now) {
-      ctx.clearRect(0, 0, width, height)
-      ctx.lineCap = 'round'
+      ctx.fillStyle = BG_COLOR
+      ctx.fillRect(0, 0, width, height)
 
-      // Resolve each blade's tip (lay + breeze) once, reused across passes.
       const t = now / 1000
-      for (const b of blades) {
-        const len = b.lean * LAY_DISTANCE
-        const ph = t * SWAY_RATE * b.swaySpeed
-        const bx = Math.sin(ph + b.phaseX) * SWAY_AMP
-        const by = Math.cos(ph + b.phaseY) * SWAY_AMP * 0.5
-        b.ex = b.x + Math.cos(b.angle) * len + bx
-        b.ey = b.y + Math.sin(b.angle) * len + by
+      const combSx = DOT_CELL_PX * 2
+
+      // Fast path when no little blades are leaning: one sprite stamp per blade
+      // (baked shadow + orange dot) with zero path tessellation.
+      if (activeBlades.length === 0) {
+        for (let i = 0; i < blades.length; i++) {
+          const b = blades[i]
+          const ph = t * SWAY_RATE * b.swaySpeed
+          const bx = fastSin(ph + b.phaseX) * SWAY_AMP * 0.5
+          const by = fastCos(ph + b.phaseY) * SWAY_AMP * 0.25
+          ctx.drawImage(
+            dotSheet,
+            combSx,
+            0,
+            DOT_CELL_PX,
+            DOT_CELL_PX,
+            b.x + bx - DOT_HALF,
+            b.y + by - DOT_HALF,
+            DOT_CELL_CSS,
+            DOT_CELL_CSS,
+          )
+        }
+        for (const b of bigBlades) drawBig(b, now)
+        return
       }
 
-      const shadowDy = BLADE_RADIUS * 0.55 // contact shadow drops straight down
+      ctx.lineCap = 'round'
+      // Resolve each blade's tip (lay + breeze) once, reused across passes.
+      for (let i = 0; i < blades.length; i++) {
+        const b = blades[i]
+        const ph = t * SWAY_RATE * b.swaySpeed
+        const bx = fastSin(ph + b.phaseX) * SWAY_AMP
+        const by = fastCos(ph + b.phaseY) * SWAY_AMP * 0.5
+        if (b.lean > 0) {
+          const len = b.lean * LAY_DISTANCE
+          b.ex = b.x + Math.cos(b.angle) * len + bx
+          b.ey = b.y + Math.sin(b.angle) * len + by
+        } else {
+          b.ex = b.x + bx * 0.5
+          b.ey = b.y + by * 0.5
+        }
+      }
 
       // Pass 1 — contact shadows beneath every blade.
-      strokeShadows(shadowDy)
-
-      // Pass 2 — the solid bodies, all in one path: they're opaque and one
-      // colour, so a single stroke is pixel-identical to one per blade. A
-      // zero-length round cap is a perfect dot.
-      ctx.strokeStyle = GRASS_COLOR
+      for (let i = 0; i < blades.length; i++) {
+        const b = blades[i]
+        if (b.lean > 0) continue
+        ctx.drawImage(
+          dotSheet,
+          0,
+          0,
+          DOT_CELL_PX,
+          DOT_CELL_PX,
+          b.ex - DOT_HALF,
+          b.ey + SHADOW_DY - DOT_HALF,
+          DOT_CELL_CSS,
+          DOT_CELL_CSS,
+        )
+      }
+      ctx.strokeStyle = SHADOW_COLOR
       ctx.lineWidth = BLADE_RADIUS * 2
+      for (let i = 0; i < activeBlades.length; i++) {
+        const b = activeBlades[i]
+        if (b.lean === 0) continue
+        if (b.lean * LAY_DISTANCE < 1) {
+          ctx.drawImage(
+            dotSheet,
+            0,
+            0,
+            DOT_CELL_PX,
+            DOT_CELL_PX,
+            b.ex - DOT_HALF,
+            b.ey + SHADOW_DY - DOT_HALF,
+            DOT_CELL_CSS,
+            DOT_CELL_CSS,
+          )
+        } else {
+          ctx.beginPath()
+          ctx.moveTo(b.x, b.y + SHADOW_DY)
+          ctx.lineTo(b.ex, b.ey + SHADOW_DY)
+          ctx.stroke()
+        }
+      }
+
+      // Pass 2 — solid blade bodies.
+      for (let i = 0; i < blades.length; i++) {
+        const b = blades[i]
+        if (b.lean > 0) continue
+        ctx.drawImage(
+          dotSheet,
+          DOT_CELL_PX,
+          0,
+          DOT_CELL_PX,
+          DOT_CELL_PX,
+          b.ex - DOT_HALF,
+          b.ey - DOT_HALF,
+          DOT_CELL_CSS,
+          DOT_CELL_CSS,
+        )
+      }
+      ctx.strokeStyle = GRASS_COLOR
       ctx.beginPath()
-      for (const b of blades) {
+      for (let i = 0; i < activeBlades.length; i++) {
+        const b = activeBlades[i]
+        if (b.lean === 0) continue
         ctx.moveTo(b.x, b.y)
         ctx.lineTo(b.ex, b.ey)
       }
@@ -1250,14 +1567,9 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
         slab(b.x, b.y, tipX, tipY)
         ctx.fill()
         ctx.stroke()
-        let fontPx = Math.round(r * 0.95)
+        const baseFontPx = b.drawnFontPx || Math.round(b.r * 0.95)
+        const fontPx = Math.max(8, Math.round((baseFontPx * r) / b.r))
         ctx.font = `${fontPx}px Bungee, system-ui, sans-serif`
-        const maxW = half * 2 - r * 0.8
-        const w = ctx.measureText(b.label).width
-        if (w > maxW) {
-          fontPx = Math.floor((fontPx * maxW) / w)
-          ctx.font = `${fontPx}px Bungee, system-ui, sans-serif`
-        }
         ctx.fillStyle = RING_COLOR
         ctx.textAlign = 'center'
         ctx.textBaseline = 'middle'
@@ -1276,64 +1588,288 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
     // The whole field running the scripted routine. Two passes (shadows, then
     // neon bodies) so every blade's contact shadow stays beneath the colour.
     function drawDance(now) {
-      ctx.clearRect(0, 0, width, height)
+      ctx.fillStyle = BG_COLOR
+      ctx.fillRect(0, 0, width, height)
       ctx.lineCap = 'round'
       const td = (now - dance.runStart) / 1000
       const seg = resolveSeg(td)
       const shadowDy = BLADE_RADIUS * 0.55
+      const driftBuckets = ((td * DANCE_HUE_DRIFT) / HUE_STEP) | 0
+      const hueDrift = td * DANCE_HUE_DRIFT
+      const segName = seg.name
+      const st = seg.t
 
-      ctx.strokeStyle = SHADOW_COLOR
-      for (const b of blades) {
-        const pose = danceArms(b, bladeParity(b), seg.name, seg.t, width, height)
-        b.dancePose = pose
-        ctx.lineWidth = BLADE_RADIUS * 2 * pose.scale
-        for (const arm of pose.arms) {
+      if (segName === 'rippleDiag' || segName === 'rippleFractal' || segName === 'rippleRadial') {
+        const invW = 1 / width
+        const invH = 1 / height
+        const halfW = width * 0.5
+        const halfH = height * 0.5
+        const fade = edgeFade(st)
+        const travel = st * 2.9
+        const phase = st * Math.PI * 2 * 1.6
+        const radPhase = st * 2 * Math.PI * 2.5
+
+        ctx.fillStyle = SHADOW_COLOR
+        ctx.beginPath()
+        for (let i = 0; i < blades.length; i++) {
+          const b = blades[i]
+          let scale = 1
+          if (segName === 'rippleDiag') {
+            const u = (1 - b.x * invW + b.y * invH) * 0.5
+            let bump = 0
+            for (let k = 0; k < 5; k++) {
+              const c = travel - 0.2 - k * 0.34
+              bump = Math.max(bump, Math.exp(-(((u - c) / 0.085) ** 2)))
+            }
+            scale = 1 + (DANCE_BIG - 1) * bump * fade
+          } else if (segName === 'rippleFractal') {
+            const dx = b.x - halfW
+            const dy = b.y - halfH
+            const rho = Math.hypot(dx, dy)
+            let v = 0
+            for (let m = 0; m < 6; m++) {
+              const a = (Math.PI * m) / 6
+              v += Math.cos((Math.cos(a) * dx + Math.sin(a) * dy) * 0.05 - phase)
+            }
+            v /= 6
+            const ring = Math.cos(rho * 0.045 - phase)
+            const cell = Math.abs(v) * 0.7 + Math.abs(ring) * 0.3
+            const target = DANCE_SMALL + (DANCE_BIG - DANCE_SMALL) * cell
+            scale = 1 + (target - 1) * fade
+          } else {
+            const dx = b.x - halfW
+            const dy = b.y - halfH
+            const dist = Math.hypot(dx, dy)
+            const ring = Math.sin(dist * 0.03 - radPhase)
+            const sym = 0.5 + 0.5 * Math.cos(6 * Math.atan2(dy, dx))
+            const target = 1 + (DANCE_BIG - 1) * Math.max(0, ring) * sym
+            scale = 1 + (target - 1) * fade
+          }
+          const r = BLADE_RADIUS * scale
+          b.danceR = r
+          ctx.moveTo(b.x + r, b.y + shadowDy)
+          ctx.arc(b.x, b.y + shadowDy, r, 0, Math.PI * 2)
+        }
+        ctx.fill()
+
+        for (let g = 0; g < HUE_BUCKETS; g++) {
+          const group = danceHueGroups[g]
+          if (group.length === 0) continue
+          ctx.fillStyle = HSL_BUCKETS[(g + driftBuckets) % HUE_BUCKETS]
           ctx.beginPath()
-          ctx.moveTo(b.x, b.y + shadowDy)
-          ctx.lineTo(b.x + Math.cos(arm.a) * arm.len, b.y + Math.sin(arm.a) * arm.len + shadowDy)
+          for (let i = 0; i < group.length; i++) {
+            const b = group[i]
+            const r = b.danceR
+            ctx.moveTo(b.x + r, b.y)
+            ctx.arc(b.x, b.y, r, 0, Math.PI * 2)
+          }
+          ctx.fill()
+        }
+      } else {
+        const ob = DANCE_REACH * outBack(st)
+        let dx0 = 0
+        let dy0 = 0
+        let dx1 = 0
+        let dy1 = 0
+        let twoPerBlade = false
+        let isSpin = false
+        let isZero = false
+
+        if (segName === 'nw' || segName === 'ne' || segName === 'sw' || segName === 'se') {
+          const a =
+            segName === 'nw'
+              ? (-3 * Math.PI) / 4
+              : segName === 'ne'
+                ? -Math.PI / 4
+                : segName === 'sw'
+                  ? (3 * Math.PI) / 4
+                  : Math.PI / 4
+          dx0 = Math.cos(a) * ob
+          dy0 = Math.sin(a) * ob
+          isZero = ob < 0.5
+        } else if (segName === 'spin') {
+          const ext = st < 0.2 ? st / 0.2 : st > 0.8 ? (1 - st) / 0.2 : 1
+          const spin = clamp01((st - 0.2) / 0.6)
+          const len = DANCE_REACH * ext
+          const a0 = -Math.PI / 2 - 2 * Math.PI * spin
+          const a1 = -Math.PI / 2 + 2 * Math.PI * spin
+          dx0 = Math.cos(a0) * len
+          dy0 = Math.sin(a0) * len
+          dx1 = Math.cos(a1) * len
+          dy1 = Math.sin(a1) * len
+          isSpin = true
+          isZero = len < 0.5
+        } else if (segName === 'plus') {
+          dx0 = ob
+          dy0 = 0
+          dx1 = 0
+          dy1 = ob
+          twoPerBlade = true
+          isZero = ob < 0.5
+        } else if (segName === 'cross') {
+          const d = ob * COS45
+          dx0 = d
+          dy0 = d
+          dx1 = d
+          dy1 = -d
+          twoPerBlade = true
+          isZero = ob < 0.5
+        } else {
+          isZero = true
+        }
+
+        if (isZero) {
+          ctx.fillStyle = SHADOW_COLOR
+          ctx.beginPath()
+          for (let i = 0; i < blades.length; i++) {
+            const b = blades[i]
+            ctx.moveTo(b.x + BLADE_RADIUS, b.y + shadowDy)
+            ctx.arc(b.x, b.y + shadowDy, BLADE_RADIUS, 0, Math.PI * 2)
+          }
+          ctx.fill()
+
+          for (let g = 0; g < HUE_BUCKETS; g++) {
+            const group = danceHueGroups[g]
+            if (group.length === 0) continue
+            ctx.fillStyle = HSL_BUCKETS[(g + driftBuckets) % HUE_BUCKETS]
+            ctx.beginPath()
+            for (let i = 0; i < group.length; i++) {
+              const b = group[i]
+              ctx.moveTo(b.x + BLADE_RADIUS, b.y)
+              ctx.arc(b.x, b.y, BLADE_RADIUS, 0, Math.PI * 2)
+            }
+            ctx.fill()
+          }
+        } else {
+          ctx.strokeStyle = SHADOW_COLOR
+          ctx.lineWidth = BLADE_RADIUS * 2
+          ctx.beginPath()
+          if (twoPerBlade) {
+            for (let i = 0; i < blades.length; i++) {
+              const b = blades[i]
+              ctx.moveTo(b.x - dx0, b.y - dy0 + shadowDy)
+              ctx.lineTo(b.x + dx0, b.y + dy0 + shadowDy)
+              ctx.moveTo(b.x - dx1, b.y - dy1 + shadowDy)
+              ctx.lineTo(b.x + dx1, b.y + dy1 + shadowDy)
+            }
+          } else if (isSpin) {
+            for (let i = 0; i < blades.length; i++) {
+              const b = blades[i]
+              const dx = b.parity ? dx1 : dx0
+              const dy = b.parity ? dy1 : dy0
+              ctx.moveTo(b.x, b.y + shadowDy)
+              ctx.lineTo(b.x + dx, b.y + dy + shadowDy)
+            }
+          } else {
+            for (let i = 0; i < blades.length; i++) {
+              const b = blades[i]
+              ctx.moveTo(b.x, b.y + shadowDy)
+              ctx.lineTo(b.x + dx0, b.y + dy0 + shadowDy)
+            }
+          }
           ctx.stroke()
+
+          for (let g = 0; g < HUE_BUCKETS; g++) {
+            const group = danceHueGroups[g]
+            if (group.length === 0) continue
+            ctx.strokeStyle = HSL_BUCKETS[(g + driftBuckets) % HUE_BUCKETS]
+            ctx.beginPath()
+            if (twoPerBlade) {
+              for (let i = 0; i < group.length; i++) {
+                const b = group[i]
+                ctx.moveTo(b.x - dx0, b.y - dy0)
+                ctx.lineTo(b.x + dx0, b.y + dy0)
+                ctx.moveTo(b.x - dx1, b.y - dy1)
+                ctx.lineTo(b.x + dx1, b.y + dy1)
+              }
+            } else if (isSpin) {
+              for (let i = 0; i < group.length; i++) {
+                const b = group[i]
+                const dx = b.parity ? dx1 : dx0
+                const dy = b.parity ? dy1 : dy0
+                ctx.moveTo(b.x, b.y)
+                ctx.lineTo(b.x + dx, b.y + dy)
+              }
+            } else {
+              for (let i = 0; i < group.length; i++) {
+                const b = group[i]
+                ctx.moveTo(b.x, b.y)
+                ctx.lineTo(b.x + dx0, b.y + dy0)
+              }
+            }
+            ctx.stroke()
+          }
         }
       }
 
-      for (const b of blades) {
-        const { arms, scale } = b.dancePose
-        ctx.strokeStyle = `hsl(${(b.danceHue + td * DANCE_HUE_DRIFT) % 360} 100% 60%)`
-        ctx.lineWidth = BLADE_RADIUS * 2 * scale
-        for (const arm of arms) {
-          ctx.beginPath()
-          ctx.moveTo(b.x, b.y)
-          ctx.lineTo(b.x + Math.cos(arm.a) * arm.len, b.y + Math.sin(arm.a) * arm.len)
-          ctx.stroke()
-        }
-      }
-
-      for (const b of bigBlades) drawBigDance(b, td, seg, (b.danceHue + td * DANCE_HUE_DRIFT) % 360)
+      for (const b of bigBlades) drawBigDance(b, td, seg, (b.danceHue + hueDrift) % 360)
     }
 
     // The field as flat resting dots, colours lerped between orange (mix 0) and
     // the neon rave (mix 1) and the breeze damped out as mix rises. Drawn either
     // side of the routine so the field gathers in and fades out without snapping.
     function drawTransition(now, mix, hueOffset) {
-      ctx.clearRect(0, 0, width, height)
+      ctx.fillStyle = BG_COLOR
+      ctx.fillRect(0, 0, width, height)
       ctx.lineCap = 'round'
       const t = now / 1000
       const swayAmt = 1 - mix
-      for (const b of blades) {
+      const shadowDy = BLADE_RADIUS * 0.55
+
+      for (let i = 0; i < blades.length; i++) {
+        const b = blades[i]
         const ph = t * SWAY_RATE * b.swaySpeed
-        const bx = Math.sin(ph + b.phaseX) * SWAY_AMP * swayAmt
-        const by = Math.cos(ph + b.phaseY) * SWAY_AMP * 0.5 * swayAmt
-        b.ex = b.x + Math.cos(b.angle) * b.lean * LAY_DISTANCE + bx
-        b.ey = b.y + Math.sin(b.angle) * b.lean * LAY_DISTANCE + by
+        const bx = fastSin(ph + b.phaseX) * SWAY_AMP * swayAmt
+        const by = fastCos(ph + b.phaseY) * SWAY_AMP * 0.5 * swayAmt
+        if (b.lean > 0) {
+          const len = b.lean * LAY_DISTANCE
+          b.ex = b.x + Math.cos(b.angle) * len + bx
+          b.ey = b.y + Math.sin(b.angle) * len + by
+        } else {
+          b.ex = b.x + bx
+          b.ey = b.y + by
+        }
       }
-      strokeShadows(BLADE_RADIUS * 0.55)
-      ctx.lineWidth = BLADE_RADIUS * 2
-      for (const b of blades) {
-        ctx.strokeStyle = fadeColor(mix, (b.danceHue + hueOffset) % 360)
+
+      if (swayAmt < 0.05 && activeBlades.length === 0) {
+        ctx.fillStyle = SHADOW_COLOR
         ctx.beginPath()
-        ctx.moveTo(b.x, b.y)
-        ctx.lineTo(b.ex, b.ey)
-        ctx.stroke()
+        for (let i = 0; i < blades.length; i++) {
+          const b = blades[i]
+          ctx.moveTo(b.x + BLADE_RADIUS, b.y + shadowDy)
+          ctx.arc(b.x, b.y + shadowDy, BLADE_RADIUS, 0, Math.PI * 2)
+        }
+        ctx.fill()
+
+        for (let g = 0; g < HUE_BUCKETS; g++) {
+          const group = danceHueGroups[g]
+          if (group.length === 0) continue
+          ctx.fillStyle = fadeColor(mix, (g * HUE_STEP + hueOffset) % 360)
+          ctx.beginPath()
+          for (let i = 0; i < group.length; i++) {
+            const b = group[i]
+            ctx.moveTo(b.x + BLADE_RADIUS, b.y)
+            ctx.arc(b.x, b.y, BLADE_RADIUS, 0, Math.PI * 2)
+          }
+          ctx.fill()
+        }
+      } else {
+        strokeShadows(shadowDy)
+        ctx.lineWidth = BLADE_RADIUS * 2
+        for (let g = 0; g < HUE_BUCKETS; g++) {
+          const group = danceHueGroups[g]
+          if (group.length === 0) continue
+          ctx.strokeStyle = fadeColor(mix, (g * HUE_STEP + hueOffset) % 360)
+          ctx.beginPath()
+          for (let i = 0; i < group.length; i++) {
+            const b = group[i]
+            ctx.moveTo(b.x, b.y)
+            ctx.lineTo(b.ex, b.ey)
+          }
+          ctx.stroke()
+        }
       }
+
       for (const b of bigBlades) {
         b.liveHue = (b.danceHue + hueOffset) % 360
         drawBig(b, now, fadeColor(mix, b.liveHue))
@@ -1357,11 +1893,19 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
         if (dance.phase === 'intro') {
           const p = clamp01((now - dance.phaseStart) / 1000 / DANCE_INTRO)
           // Gather the swaying field back to rest as the colours/audio fade in.
-          for (const b of blades) b.lean = approach(b.lean, 0, dt, 0.12)
+          for (let i = activeBlades.length - 1; i >= 0; i--) {
+            const b = activeBlades[i]
+            b.lean = approach(b.lean, 0, dt, 0.12)
+          }
           for (const b of bigBlades) b.lean = approach(b.lean, 0, dt, 0.12)
           audio.volume = p * AUDIO_VOLUME
           drawTransition(now, p, 0)
           if (p >= 1) {
+            for (let i = 0; i < activeBlades.length; i++) {
+              activeBlades[i].lean = 0
+              activeBlades[i].active = false
+            }
+            activeBlades.length = 0
             dance.phase = 'run'
             dance.runStart = now
           }
@@ -1399,7 +1943,21 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
         if (speed > MIN_CURSOR_SPEED) {
           const dragUx = pointer.vx / speed
           const dragUy = pointer.vy / speed
-          for (const b of blades) influence(b, CURSOR_REACH, 0, dragUx, dragUy, now)
+          const cx = ((pointer.x + OFFSCREEN_PAD) / GRID_CELL) | 0
+          const cy = ((pointer.y + OFFSCREEN_PAD) / GRID_CELL) | 0
+          const x0 = Math.max(0, cx - 1)
+          const x1 = Math.min(gridCols - 1, cx + 1)
+          const y0 = Math.max(0, cy - 1)
+          const y1 = Math.min(gridRows - 1, cy + 1)
+          for (let gy = y0; gy <= y1; gy++) {
+            const row = gy * gridCols
+            for (let gx = x0; gx <= x1; gx++) {
+              const cell = bladeGrid[row + gx]
+              for (let i = 0; i < cell.length; i++) {
+                influence(cell[i], CURSOR_REACH, 0, dragUx, dragUy, now)
+              }
+            }
+          }
           for (const b of bigBlades) influence(b, b.r + b.reachPad, b.halfLen, dragUx, dragUy, now)
         }
       }
@@ -1431,6 +1989,10 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
               // drops below threshold, then next frame snaps to new direction.
               b.lean = approach(b.lean, 0, dt, WIND_LAY)
             }
+            if (!b.kind && !b.active && b.lean > 0) {
+              b.active = true
+              activeBlades.push(b)
+            }
           }
           for (const b of blades) applyWind(b)
           for (const b of bigBlades) applyWind(b)
@@ -1438,7 +2000,17 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
       }
 
       if (!windActive) {
-        for (const b of blades) settle(b, now, dt, GRASS_CFG)
+        const kLay = 1 - Math.exp(-dt / GRASS_CFG.lay)
+        const kStand = 1 - Math.exp(-dt / GRASS_CFG.stand)
+        const kTurn = 1 - Math.exp(-dt / GRASS_CFG.turn)
+        for (let i = activeBlades.length - 1; i >= 0; i--) {
+          const b = activeBlades[i]
+          settleGrass(b, now, kLay, kStand, kTurn)
+          if (!b.active) {
+            activeBlades[i] = activeBlades[activeBlades.length - 1]
+            activeBlades.pop()
+          }
+        }
         for (const b of bigBlades) settle(b, now, dt, b.cfg)
       }
 
@@ -1483,9 +2055,8 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
 
     function onMove(e) {
       if (currentMobile) return
-      const rect = container.getBoundingClientRect()
-      const x = e.clientX - rect.left
-      const y = e.clientY - rect.top
+      const x = e.clientX - containerLeft
+      const y = e.clientY - containerTop
       if (dance.active) {
         // Mouse influence is off during the party, but the links stay clickable
         // and hoverable. The pfp can't restart the party, so it isn't a target.
@@ -1586,16 +2157,65 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
 
     build()
     // The title's font loads asynchronously; rebuild once it settles so the
-    // carved holes match the final text size.
+    // carved holes match the final text size (or refresh only the bar sprite if unchanged).
     if (document.fonts && document.fonts.ready) {
-      document.fonts.ready.then(build)
+      document.fonts.ready.then(() => {
+        build(true)
+        if (reduced) draw(0)
+      })
     }
     photo.decode?.().catch(() => {})
 
+    let paused = false
+    let pauseTimer = 0
+    syncPauseRef.current = (open) => {
+      clearTimeout(pauseTimer)
+      if (open) {
+        // Wait for the 0.7s veil grow transition before pausing the canvas loop.
+        pauseTimer = setTimeout(() => {
+          paused = true
+          cancelAnimationFrame(raf)
+          raf = 0
+        }, 750)
+      } else {
+        paused = false
+        if (!reduced && !document.hidden && !raf) {
+          lastNow = performance.now()
+          raf = requestAnimationFrame(frame)
+        }
+      }
+    }
+
+    function onVisibility() {
+      if (document.hidden) {
+        cancelAnimationFrame(raf)
+        raf = 0
+        if (dance.active) {
+          dance.hiddenAt = performance.now()
+          audio.pause()
+        }
+      } else {
+        const now = performance.now()
+        if (dance.active && dance.hiddenAt) {
+          const elapsed = now - dance.hiddenAt
+          dance.phaseStart += elapsed
+          dance.runStart += elapsed
+          dance.hiddenAt = 0
+          audio.play().catch(() => {})
+        }
+        if (!reduced && !paused && !raf) {
+          lastNow = now
+          raf = requestAnimationFrame(frame)
+        }
+      }
+    }
+
     container.addEventListener('click', onClick)
+    document.addEventListener('visibilitychange', onVisibility)
     if (reduced) {
       draw(0) // static field, no interaction
     } else {
+      if (projectsOpenRef.current) syncPauseRef.current(true)
       raf = requestAnimationFrame(frame)
       container.addEventListener('pointermove', onMove)
       container.addEventListener('pointerleave', onLeave)
@@ -1603,22 +2223,21 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
 
     // Only rebuild on a real size change; a rebuild re-scatters the blades, so
     // sub-pixel jitter (e.g. scrollbar rounding at fractional zoom) is ignored.
-    let observedW = -1
-    let observedH = -1
     const resize = new ResizeObserver(() => {
       const rect = container.getBoundingClientRect()
       if (Math.abs(rect.width - observedW) < 1 && Math.abs(rect.height - observedH) < 1) return
-      observedW = rect.width
-      observedH = rect.height
       build()
       if (reduced) draw(0)
     })
     resize.observe(container)
 
     return () => {
+      clearTimeout(pauseTimer)
+      syncPauseRef.current = null
       cancelAnimationFrame(raf)
       resize.disconnect()
       audio.pause()
+      document.removeEventListener('visibilitychange', onVisibility)
       container.removeEventListener('click', onClick)
       container.removeEventListener('pointermove', onMove)
       container.removeEventListener('pointerleave', onLeave)

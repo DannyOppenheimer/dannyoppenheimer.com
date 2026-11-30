@@ -191,6 +191,7 @@ export default function ProjectsView({ origin, onClose, projectSlug = DEFAULT_PR
     : { left: `${origin.labelCx ?? origin.cx}px`, top: `${origin.labelCy ?? origin.cy}px`, transform: 'translate(-50%, -50%)', fontSize: `${origin.fontPx}px` }
 
   const p = PROJECTS[selected]
+  let sectionStart = 0
 
   const selectProject = (i) => {
     selectedRef.current = i
@@ -217,7 +218,9 @@ export default function ProjectsView({ origin, onClose, projectSlug = DEFAULT_PR
           <nav className="arcade__menu" ref={menuRef} aria-label="Project navigation">
             <p className="arcade__menu-label">Project Select</p>
             <div className="arcade__cursor" style={{ transform: `translateY(${cursorY}px)` }} aria-hidden="true">▶</div>
-            {PROJECTS.map((proj, i) => (
+            {PROJECTS.map((proj, i) => {
+              if (proj.section) sectionStart = i
+              return (
               <Fragment key={proj.title}>
               {proj.section && (
                 <p className="arcade__section" role="presentation">{proj.section}</p>
@@ -231,11 +234,12 @@ export default function ProjectsView({ origin, onClose, projectSlug = DEFAULT_PR
                 aria-pressed={selected === i}
                 onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') selectProject(i) }}
               >
-                <span className="arcade__num">0{i + 1}</span>
+                <span className="arcade__num">0{i - sectionStart + 1}</span>
                 <span className="arcade__name">{proj.title}</span>
               </div>
               </Fragment>
-            ))}
+              )
+            })}
             <p className="arcade__hint">↑ ↓ to navigate</p>
           </nav>
 

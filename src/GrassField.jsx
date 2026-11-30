@@ -183,6 +183,9 @@ const HUE_BUCKETS = 72
 const HUE_STEP = 360 / HUE_BUCKETS
 const HSL_BUCKETS = Array.from({ length: HUE_BUCKETS }, (_, i) => `hsl(${i * HUE_STEP} 100% 60%)`)
 const COS45 = Math.SQRT1_2
+// The six plane-wave directions of the cymatic "rippleFractal" dance move.
+const FRACTAL_COS = Array.from({ length: 6 }, (_, m) => Math.cos((Math.PI * m) / 6))
+const FRACTAL_SIN = Array.from({ length: 6 }, (_, m) => Math.sin((Math.PI * m) / 6))
 
 // Ease `cur` toward `target`, closing the gap over time-constant `time` (s).
 // Exponential + dt-based, so the feel is identical at any frame rate.
@@ -527,6 +530,7 @@ function makeBlade(x, y) {
     lastHit: -Infinity,
     parity: 0,
     active: false,
+    near: false,
     phaseX: Math.random() * Math.PI * 2,
     phaseY: Math.random() * Math.PI * 2,
     swaySpeed: 0.7 + Math.random() * 0.6,
@@ -808,7 +812,7 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
       pointer.active = false
       pointer.vx = 0
       pointer.vy = 0
-      container.style.cursor = ''
+      setCursor('')
       try {
         audio.currentTime = AUDIO_START
       } catch {
@@ -1455,10 +1459,55 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
         }
       }
 
-      // Pass 1 — contact shadows beneath every blade.
+      // Only resting blades whose sprite could touch a leaning blade's shadow
+      // need the split shadow/body passes below (so that shadow lands under
+      // their body). Everything else is stamped with the combined shadow+dot
+      // sprite in one draw, exactly as in the idle fast path — roughly halving
+      // draw calls while the cursor is pushing grass.
+      let nearL = Infinity
+      let nearT = Infinity
+      let nearR = -Infinity
+      let nearB = -Infinity
+      for (let i = 0; i < activeBlades.length; i++) {
+        const b = activeBlades[i]
+        if (b.lean === 0) continue
+        const l = b.x < b.ex ? b.x : b.ex
+        const r = b.x < b.ex ? b.ex : b.x
+        const tp = b.y < b.ey ? b.y : b.ey
+        const bt = b.y < b.ey ? b.ey : b.y
+        if (l < nearL) nearL = l
+        if (r > nearR) nearR = r
+        if (tp < nearT) nearT = tp
+        if (bt > nearB) nearB = bt
+      }
+      // Leaning shadow stroke half-width + resting sprite extent + AA slack.
+      const NEAR_PAD = BLADE_RADIUS * 2 + SHADOW_DY + 2
+      nearL -= NEAR_PAD
+      nearR += NEAR_PAD
+      nearT -= NEAR_PAD
+      nearB += NEAR_PAD
       for (let i = 0; i < blades.length; i++) {
         const b = blades[i]
         if (b.lean > 0) continue
+        b.near = b.ex > nearL && b.ex < nearR && b.ey > nearT && b.ey < nearB
+        if (b.near) continue
+        ctx.drawImage(
+          dotSheet,
+          combSx,
+          0,
+          DOT_CELL_PX,
+          DOT_CELL_PX,
+          b.ex - DOT_HALF,
+          b.ey - DOT_HALF,
+          DOT_CELL_CSS,
+          DOT_CELL_CSS,
+        )
+      }
+
+      // Pass 1 — contact shadows beneath every blade near the action.
+      for (let i = 0; i < blades.length; i++) {
+        const b = blades[i]
+        if (b.lean > 0 || !b.near) continue
         ctx.drawImage(
           dotSheet,
           0,
@@ -1499,7 +1548,7 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
       // Pass 2 — solid blade bodies.
       for (let i = 0; i < blades.length; i++) {
         const b = blades[i]
-        if (b.lean > 0) continue
+        if (b.lean > 0 || !b.near) continue
         ctx.drawImage(
           dotSheet,
           DOT_CELL_PX,
@@ -1628,8 +1677,7 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
             const rho = Math.hypot(dx, dy)
             let v = 0
             for (let m = 0; m < 6; m++) {
-              const a = (Math.PI * m) / 6
-              v += Math.cos((Math.cos(a) * dx + Math.sin(a) * dy) * 0.05 - phase)
+              v += Math.cos((FRACTAL_COS[m] * dx + FRACTAL_SIN[m] * dy) * 0.05 - phase)
             }
             v /= 6
             const ring = Math.cos(rho * 0.045 - phase)
@@ -2062,7 +2110,7 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
         // and hoverable. The pfp can't restart the party, so it isn't a target.
         const hovered = bladeAt(x, y)
         updateMailHover(hovered)
-        container.style.cursor = hovered ? 'pointer' : ''
+        setCursor(hovered ? 'pointer' : '')
         return
       }
       if (!pointer.active) {
@@ -2077,7 +2125,16 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
 
       const hovered = bladeAt(x, y)
       updateMailHover(hovered)
-      container.style.cursor = hovered || onPfp(x, y) ? 'pointer' : ''
+      setCursor(hovered || onPfp(x, y) ? 'pointer' : '')
+    }
+
+    // Only touch the style when the value actually changes, rather than on
+    // every pointermove event.
+    let cursorStyle = ''
+    function setCursor(value) {
+      if (value === cursorStyle) return
+      cursorStyle = value
+      container.style.cursor = value
     }
 
     function onLeave() {
@@ -2085,7 +2142,7 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
       pointer.active = false
       pointer.vx = 0
       pointer.vy = 0
-      container.style.cursor = ''
+      setCursor('')
     }
 
     function onClick(e) {

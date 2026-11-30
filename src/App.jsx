@@ -3,7 +3,7 @@ import './App.css'
 import GrassField from './GrassField.jsx'
 import CursorTrail from './CursorTrail.jsx'
 import ProjectsView from './ProjectsView.jsx'
-import { DEFAULT_PROJECT_SLUG, PROJECT_SLUGS } from './projects.js'
+import { DEFAULT_PROJECT_SLUG, PROJECT_SLUGS, preloadProjectImages } from './projects.js'
 
 function projectSlugFromUrl() {
   const hash = window.location.hash
@@ -47,6 +47,7 @@ export default function App() {
   }, [])
 
   const openProjects = useCallback((origin) => {
+    preloadProjectImages()
     const slug = projectSlugRef.current ?? DEFAULT_PROJECT_SLUG
     projectSlugRef.current = slug
     setProjectSlug(slug)
@@ -71,6 +72,25 @@ export default function App() {
       window.history.back()
     } else if (projectSlugFromUrl()) {
       window.history.replaceState(null, '', pageUrl())
+    }
+  }, [])
+
+  // Once the landing page has fully loaded, quietly fetch the project
+  // screenshots in the background so the projects page opens with them ready.
+  useEffect(() => {
+    const hasIdle = 'requestIdleCallback' in window
+    let id = 0
+    const schedule = () => {
+      id = hasIdle
+        ? window.requestIdleCallback(preloadProjectImages, { timeout: 3000 })
+        : window.setTimeout(preloadProjectImages, 1000)
+    }
+    if (document.readyState === 'complete') schedule()
+    else window.addEventListener('load', schedule, { once: true })
+    return () => {
+      window.removeEventListener('load', schedule)
+      if (hasIdle) window.cancelIdleCallback(id)
+      else window.clearTimeout(id)
     }
   }, [])
 

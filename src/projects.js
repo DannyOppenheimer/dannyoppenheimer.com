@@ -77,3 +77,27 @@ export const PROJECTS = [
 
 export const PROJECT_SLUGS = PROJECTS.map(project => project.slug)
 export const DEFAULT_PROJECT_SLUG = PROJECTS[0].slug
+
+// Warm the browser cache with every project screenshot so the projects page
+// shows them instantly the first time it opens. Images are fetched one at a
+// time (default project first) so they never compete with each other or with
+// anything the page itself needs, and each is decoded off the main thread
+// before the next starts. The decoded Image objects are kept referenced so the
+// browser keeps them ready to paint. Videos are skipped: they're large and
+// stream fine on their own. Idempotent; honours the data-saver setting.
+const warmed = []
+let preloadStarted = false
+export function preloadProjectImages() {
+  if (preloadStarted || navigator.connection?.saveData) return
+  preloadStarted = true
+  const srcs = PROJECTS.flatMap(p => (p.images ? p.images.map(i => i.src) : p.img ? [p.img] : []))
+  const next = () => {
+    const src = srcs.shift()
+    if (!src) return
+    const img = new Image()
+    img.src = src
+    warmed.push(img)
+    img.decode().catch(() => {}).finally(next)
+  }
+  next()
+}

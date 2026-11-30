@@ -216,7 +216,6 @@ export default function ProjectsView({ origin, onClose, projectSlug = DEFAULT_PR
 
           {/* Left: scrollable menu list */}
           <nav className="arcade__menu" ref={menuRef} aria-label="Project navigation">
-            <p className="arcade__menu-label">Project Select</p>
             <div className="arcade__cursor" style={{ transform: `translateY(${cursorY}px)` }} aria-hidden="true">▶</div>
             {PROJECTS.map((proj, i) => {
               if (proj.section) sectionStart = i

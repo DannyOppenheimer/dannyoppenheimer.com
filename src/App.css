@@ -272,7 +272,7 @@
   opacity: 0.4;
 }
 
-.arcade__menu-label + .arcade__cursor + .arcade__section {
+.arcade__cursor + .arcade__section {
   margin-top: 0;
 }
 

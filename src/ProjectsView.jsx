@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { DEFAULT_PROJECT_SLUG, PROJECTS } from './projects.js'
 
 const ORANGE_RGB = [194, 65, 12]
@@ -218,8 +218,11 @@ export default function ProjectsView({ origin, onClose, projectSlug = DEFAULT_PR
             <p className="arcade__menu-label">Project Select</p>
             <div className="arcade__cursor" style={{ transform: `translateY(${cursorY}px)` }} aria-hidden="true">▶</div>
             {PROJECTS.map((proj, i) => (
+              <Fragment key={proj.title}>
+              {proj.section && (
+                <p className="arcade__section" role="presentation">{proj.section}</p>
+              )}
               <div
-                key={proj.title}
                 ref={el => { itemRefs.current[i] = el }}
                 className={`arcade__item${selected === i ? ' arcade__item--sel' : ''}`}
                 onClick={() => selectProject(i)}
@@ -231,6 +234,7 @@ export default function ProjectsView({ origin, onClose, projectSlug = DEFAULT_PR
                 <span className="arcade__num">0{i + 1}</span>
                 <span className="arcade__name">{proj.title}</span>
               </div>
+              </Fragment>
             ))}
             <p className="arcade__hint">↑ ↓ to navigate</p>
           </nav>

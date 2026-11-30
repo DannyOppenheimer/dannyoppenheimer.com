@@ -262,6 +262,20 @@
   opacity: 0.4;
 }
 
+.arcade__section {
+  margin: 1.6rem 0 0.9rem;
+  font-family: 'Bungee', system-ui, sans-serif;
+  font-size: 0.72rem;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--off-white);
+  opacity: 0.4;
+}
+
+.arcade__menu-label + .arcade__cursor + .arcade__section {
+  margin-top: 0;
+}
+
 /* Single ▶ that glides between items */
 .arcade__cursor {
   position: absolute;

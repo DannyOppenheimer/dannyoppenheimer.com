@@ -57,14 +57,6 @@ export const PROJECTS = [
     altText: 'Spyfall online game interface showing location-based social deduction gameplay',
   },
   {
-    slug: 'senior-map',
-    title: 'Senior Map',
-    href: 'https://apc-mhs.com/seniormap/',
-    img: '/projects/seniormap.png',
-    desc: 'Contributed to a long-running high school project tracking post-grad plans. Updated and integrated new Google Maps API features.',
-    altText: 'Senior Map showing interactive college and career planning tracker with Google Maps integration',
-  },
-  {
     section: 'Open Source',
     slug: 'anyps5',
     title: 'AnyPS5',
@@ -72,6 +64,14 @@ export const PROJECTS = [
     img: '/projects/anyps5.png',
     desc: 'Contributed runs of my RX 5700 XT (built on similar gfx10.1 architecture to the PS5 GPU) as an "oracle" to fix issues with AnyPS5\'s graphics shader translation including rounding issues, texture binding, tiny number handling, and more that newer GPUs can\'t catch. Top 25% contributor.',
     altText: 'AnyPS5 logo on a dark blue background',
+  },
+  {
+    slug: 'senior-map',
+    title: 'Senior Map',
+    href: 'https://apc-mhs.com/seniormap/',
+    img: '/projects/seniormap.png',
+    desc: 'Contributed to a long-running high school project tracking post-grad plans. Updated and integrated new Google Maps API features.',
+    altText: 'Senior Map showing interactive college and career planning tracker with Google Maps integration',
   },
 ]
 

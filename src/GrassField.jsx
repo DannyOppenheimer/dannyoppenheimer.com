@@ -531,6 +531,8 @@ function makeBlade(x, y) {
     parity: 0,
     active: false,
     near: false,
+    danceR: BLADE_RADIUS,
+    danceUnit: true,
     phaseX: Math.random() * Math.PI * 2,
     phaseY: Math.random() * Math.PI * 2,
     swaySpeed: 0.7 + Math.random() * 0.6,
@@ -652,6 +654,30 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
       dCtx.beginPath()
       dCtx.arc(DOT_CELL_CSS * 2 + DOT_HALF, DOT_HALF, BLADE_RADIUS, 0, Math.PI * 2)
       dCtx.fill()
+    }
+
+    // One resting-size neon dot per dance hue bucket, so dance frames can stamp
+    // normal-size dots exactly like the idle field does instead of tessellating
+    // a vector circle for every blade.
+    const hueSheet = document.createElement('canvas')
+    hueSheet.width = DOT_CELL_PX * HUE_BUCKETS
+    hueSheet.height = DOT_CELL_PX
+    {
+      const hCtx = hueSheet.getContext('2d')
+      const s = DOT_CELL_PX / DOT_CELL_CSS
+      hCtx.setTransform(s, 0, 0, s, 0, 0)
+      for (let i = 0; i < HUE_BUCKETS; i++) {
+        hCtx.fillStyle = HSL_BUCKETS[i]
+        hCtx.beginPath()
+        hCtx.arc(DOT_CELL_CSS * i + DOT_HALF, DOT_HALF, BLADE_RADIUS, 0, Math.PI * 2)
+        hCtx.fill()
+      }
+    }
+    function stampDanceShadow(x, y) {
+      ctx.drawImage(dotSheet, 0, 0, DOT_CELL_PX, DOT_CELL_PX, x - DOT_HALF, y + SHADOW_DY - DOT_HALF, DOT_CELL_CSS, DOT_CELL_CSS)
+    }
+    function stampDanceDot(x, y, colorIdx) {
+      ctx.drawImage(hueSheet, colorIdx * DOT_CELL_PX, 0, DOT_CELL_PX, DOT_CELL_PX, x - DOT_HALF, y - DOT_HALF, DOT_CELL_CSS, DOT_CELL_CSS)
     }
 
     let barHeadSprite = null
@@ -1256,11 +1282,53 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
       return pfpCache
     }
 
+    // Just the photo, clipped to a disc at the largest size the dance pulse can
+    // reach, so a pulsing head only ever scales it down. Built once per layout
+    // instead of re-rasterising the full photo every frame its size changes.
+    let pfpDisc = null
+    let pfpDiscR = 0
+    function getPfpDisc() {
+      if (!photoReady) return null
+      const pr = pfp.r * (1 + (DANCE_BIG - 1) * DANCE_JUMBO_GROW) - PFP_INSET
+      if (pfpDisc && pfpDiscR === pr) return pfpDisc
+      const size = Math.ceil(pr * 2 * dpr)
+      if (!pfpDisc) pfpDisc = document.createElement('canvas')
+      pfpDisc.width = size
+      pfpDisc.height = size
+      const dCtx = pfpDisc.getContext('2d')
+      dCtx.setTransform(size / (pr * 2), 0, 0, size / (pr * 2), 0, 0)
+      dCtx.beginPath()
+      dCtx.arc(pr, pr, pr, 0, Math.PI * 2)
+      dCtx.clip()
+      const iw = photo.naturalWidth
+      const ih = photo.naturalHeight
+      const scale = Math.max((2 * pr) / iw, (2 * pr) / ih)
+      const dw = iw * scale
+      const dh = ih * scale
+      dCtx.drawImage(photo, -(dw - 2 * pr) * 0.5, -(dh - 2 * pr) * 0.5, dw, dh)
+      pfpDiscR = pr
+      return pfpDisc
+    }
+
     // The photo head at the tip of the profile blade: cached clipped image + white ring.
     function drawPhotoHead(tipX, tipY, r) {
-      const cached = getPfpCache(r)
-      if (cached) {
-        ctx.drawImage(cached, tipX - r, tipY - r, r * 2, r * 2)
+      // Resting size: the fully cached head (photo + ring) in one blit.
+      if (r === pfp.r || !photoReady) {
+        const cached = getPfpCache(r)
+        if (cached) {
+          ctx.drawImage(cached, tipX - r, tipY - r, r * 2, r * 2)
+          return
+        }
+      } else {
+        // Pulsing (dance): scale the cached photo disc, then stroke the ring
+        // live — the same picture the per-size cache would have produced.
+        const pr = r - PFP_INSET
+        ctx.drawImage(getPfpDisc(), tipX - pr, tipY - pr, pr * 2, pr * 2)
+        ctx.strokeStyle = RING_COLOR
+        ctx.lineWidth = Math.max(4, r * 0.06)
+        ctx.beginPath()
+        ctx.arc(tipX, tipY, pr, 0, Math.PI * 2)
+        ctx.stroke()
         return
       }
       const pr = r - PFP_INSET
@@ -1695,18 +1763,31 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
           }
           const r = BLADE_RADIUS * scale
           b.danceR = r
-          ctx.moveTo(b.x + r, b.y + shadowDy)
-          ctx.arc(b.x, b.y + shadowDy, r, 0, Math.PI * 2)
+          // Most of the field sits at (or within a hair of) resting size
+          // between crests: stamp those from the sprite sheet and keep vector
+          // circles only for the dots that are actually pulsing.
+          b.danceUnit = Math.abs(r - BLADE_RADIUS) < 0.02
+          if (b.danceUnit) {
+            stampDanceShadow(b.x, b.y)
+          } else {
+            ctx.moveTo(b.x + r, b.y + shadowDy)
+            ctx.arc(b.x, b.y + shadowDy, r, 0, Math.PI * 2)
+          }
         }
         ctx.fill()
 
         for (let g = 0; g < HUE_BUCKETS; g++) {
           const group = danceHueGroups[g]
           if (group.length === 0) continue
-          ctx.fillStyle = HSL_BUCKETS[(g + driftBuckets) % HUE_BUCKETS]
+          const colorIdx = (g + driftBuckets) % HUE_BUCKETS
+          ctx.fillStyle = HSL_BUCKETS[colorIdx]
           ctx.beginPath()
           for (let i = 0; i < group.length; i++) {
             const b = group[i]
+            if (b.danceUnit) {
+              stampDanceDot(b.x, b.y, colorIdx)
+              continue
+            }
             const r = b.danceR
             ctx.moveTo(b.x + r, b.y)
             ctx.arc(b.x, b.y, r, 0, Math.PI * 2)
@@ -1767,26 +1848,17 @@ export default function GrassField({ containerRef, nameRef, onDanceChange, onOpe
         }
 
         if (isZero) {
-          ctx.fillStyle = SHADOW_COLOR
-          ctx.beginPath()
+          // Every blade is a resting-size dot: pure sprite stamps.
           for (let i = 0; i < blades.length; i++) {
-            const b = blades[i]
-            ctx.moveTo(b.x + BLADE_RADIUS, b.y + shadowDy)
-            ctx.arc(b.x, b.y + shadowDy, BLADE_RADIUS, 0, Math.PI * 2)
+            stampDanceShadow(blades[i].x, blades[i].y)
           }
-          ctx.fill()
-
           for (let g = 0; g < HUE_BUCKETS; g++) {
             const group = danceHueGroups[g]
             if (group.length === 0) continue
-            ctx.fillStyle = HSL_BUCKETS[(g + driftBuckets) % HUE_BUCKETS]
-            ctx.beginPath()
+            const colorIdx = (g + driftBuckets) % HUE_BUCKETS
             for (let i = 0; i < group.length; i++) {
-              const b = group[i]
-              ctx.moveTo(b.x + BLADE_RADIUS, b.y)
-              ctx.arc(b.x, b.y, BLADE_RADIUS, 0, Math.PI * 2)
+              stampDanceDot(group[i].x, group[i].y, colorIdx)
             }
-            ctx.fill()
           }
         } else {
           ctx.strokeStyle = SHADOW_COLOR

@@ -70,7 +70,7 @@ export const PROJECTS = [
     title: 'AnyPS5',
     href: 'https://github.com/boykopovar/AnyPS5/',
     img: '/projects/anyps5.png',
-    desc: 'Contributed runs of my RX 5700 XT (built on similar gfx10.1 architecture to the PS5 GPU) as an "oracle" to fix rounding issues in graphics shaders that newer GPUs can\'t catch. Top 25% contributor.',
+    desc: 'Contributed runs of my RX 5700 XT (built on similar gfx10.1 architecture to the PS5 GPU) as an "oracle" to fix issues with AnyPS5\'s graphics shader translation including rounding issues, texture binding, tiny number handling, and more that newer GPUs can\'t catch. Top 25% contributor.',
     altText: 'AnyPS5 logo on a dark blue background',
   },
 ]
